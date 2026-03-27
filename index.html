@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Dimension Drop - XR Tetris</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #0a0a0a; color: white; font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif; }
+        canvas { display: block; }
+        .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+    </style>
+</head>
+<body>
+    <div id="ui-root" class="relative w-full h-screen overflow-hidden pointer-events-none">
+        <!-- Start Overlay -->
+        <div id="start-overlay" class="absolute inset-0 flex items-center justify-center bg-black/90 backdrop-blur-xl z-[60] pointer-events-auto">
+            <div class="text-center max-w-md p-8">
+                <h1 class="text-6xl font-black tracking-tighter uppercase italic text-cyan-400 mb-4">Dimension Drop</h1>
+                <p class="text-xs uppercase tracking-[0.3em] opacity-50 mb-8 leading-relaxed">A spatial 3D Tetris experience for WebXR and Desktop.</p>
+                <button id="start-button" class="group relative px-12 py-4 bg-cyan-500 text-black font-black uppercase tracking-widest rounded-full hover:bg-white transition-all duration-300 hover:scale-105 active:scale-95 shadow-[0_0_40px_rgba(34,211,238,0.4)]">
+                    Initialize Session
+                </button>
+            </div>
+        </div>
+
+        <!-- Score Panel -->
+        <div id="score-panel" class="absolute top-8 left-8 p-6 bg-black/50 backdrop-blur-md rounded-2xl border border-white/10 shadow-2xl hidden">
+            <h1 class="text-3xl font-black tracking-tighter uppercase italic mb-4 text-cyan-400">Dimension Drop</h1>
+            <div class="space-y-2">
+                <div class="flex justify-between items-center gap-8">
+                    <span class="text-xs uppercase tracking-widest opacity-50 font-mono">Score</span>
+                    <span id="score-val" class="text-2xl font-mono font-bold">0</span>
+                </div>
+                <div class="flex justify-between items-center gap-8">
+                    <span class="text-xs uppercase tracking-widest opacity-50 font-mono">Level</span>
+                    <span id="level-val" class="text-2xl font-mono font-bold">1</span>
+                </div>
+            </div>
+        </div>
+
+        <!-- Game Over Overlay -->
+        <div id="game-over-overlay" class="absolute inset-0 flex items-center justify-center bg-black/80 backdrop-blur-xl z-50 hidden">
+            <div class="text-center animate-pulse">
+                <h2 class="text-6xl font-black tracking-tighter uppercase italic text-red-500 mb-2">Game Over</h2>
+                <p class="text-xs uppercase tracking-[0.5em] opacity-50">Resetting Dimension...</p>
+            </div>
+        </div>
+
+        <!-- Instructions -->
+        <div id="instructions" class="absolute bottom-8 left-1/2 -translate-x-1/2 text-center hidden">
+            <p class="text-[10px] uppercase tracking-[0.3em] opacity-30">
+                Desktop: Click & Drag to Move | R to Rotate
+            </p>
+            <p class="text-[10px] uppercase tracking-[0.3em] opacity-30 mt-1">
+                VR: Trigger to Grab | Joystick to Rotate
+            </p>
+        </div>
+    </div>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { VRButton } from 'three/addons/webxr/VRButton.js';
+        import { XRControllerModelFactory } from 'three/addons/webxr/XRControllerModelFactory.js';
+        import { XRHandModelFactory } from 'three/addons/webxr/XRHandModelFactory.js';
+
+        // --- Constants ---
+        const COLS = 8;
+        const ROWS = 12;
+        const BLOCK_SIZE = 0.1;
+        const SPAWN_Y = ROWS - 1;
+        const SPAWN_X = Math.floor(COLS / 2) - 1;
+
+        const SHAPES = {
+            I: [[1, 1, 1, 1]],
+            O: [[1, 1], [1, 1]],
+            T: [[0, 1, 0], [1, 1, 1]],
+            L: [[1, 0], [1, 0], [1, 1]],
+            J: [[0, 1], [0, 1], [1, 1]],
+            S: [[0, 1, 1], [1, 1, 0]],
+            Z: [[1, 1, 0], [0, 1, 1]],
+        };
+
+        const COLORS = {
+            I: 0x00ffff, O: 0xffff00, T: 0x800080, L: 0xffa500, J: 0x0000ff, S: 0x00ff00, Z: 0xff0000,
+        };
+
+        // --- State ---
+        let score = 0;
+        let level = 1;
+        let gameOver = false;
+        let gameStarted = false;
+        let grid = Array.from({ length: ROWS }, () => Array(COLS).fill(null));
+        let activeBlock = null;
+        let nextBlockType = getRandomShape();
+        let lastFallTime = 0;
+        let isGrabbed = false;
+        let grabbingController = null;
+        let isPinching = false;
+
+        // --- UI Elements ---
+        const startOverlay = document.getElementById('start-overlay');
+        const startButton = document.getElementById('start-button');
+        const scorePanel = document.getElementById('score-panel');
+        const scoreVal = document.getElementById('score-val');
+        const levelVal = document.getElementById('level-val');
+        const gameOverOverlay = document.getElementById('game-over-overlay');
+        const instructions = document.getElementById('instructions');
+
+        // --- Audio ---
+        let audioContext;
+        function playPing() {
+            if (!audioContext) audioContext = new (window.AudioContext || window.webkitAudioContext)();
+            if (audioContext.state === 'suspended') audioContext.resume();
+            const osc = audioContext.createOscillator();
+            const gain = audioContext.createGain();
+            osc.connect(gain);
+            gain.connect(audioContext.destination);
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(880, audioContext.currentTime);
+            gain.gain.setValueAtTime(0.1, audioContext.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.0001, audioContext.currentTime + 0.5);
+            osc.start();
+            osc.stop(audioContext.currentTime + 0.5);
+        }
+
+        // --- Three.js Setup ---
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x0a0a0a);
+        const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.01, 20);
+        camera.position.set(0, 1.2, 0.5);
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setPixelRatio(window.devicePixelRatio);
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.xr.enabled = true;
+        document.body.appendChild(renderer.domElement);
+        document.body.appendChild(VRButton.createButton(renderer));
+
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.5);
+        scene.add(ambientLight);
+        const dirLight1 = new THREE.DirectionalLight(0xffffff, 0.8);
+        dirLight1.position.set(1, 2, 1);
+        scene.add(dirLight1);
+
+        const gridGroup = new THREE.Group();
+        gridGroup.position.set(0, 0.8, -0.5);
+        scene.add(gridGroup);
+
+        const activeBlockGroup = new THREE.Group();
+        gridGroup.add(activeBlockGroup);
+        const lockedBlocksMesh = new THREE.Group();
+        gridGroup.add(lockedBlocksMesh);
+        const nextBlockGroup = new THREE.Group();
+        nextBlockGroup.position.set(0.6, 1.2, -0.4);
+        scene.add(nextBlockGroup);
+
+        const blockGeometry = new THREE.BoxGeometry(BLOCK_SIZE * 0.95, BLOCK_SIZE * 0.95, BLOCK_SIZE * 0.95);
+        const gridMaterial = new THREE.LineBasicMaterial({ color: 0x00ffff, transparent: true, opacity: 0.3 });
+
+        // Draw Grid
+        for (let i = 0; i <= COLS; i++) {
+            const geometry = new THREE.BufferGeometry().setFromPoints([
+                new THREE.Vector3((i - COLS / 2) * BLOCK_SIZE, 0, 0),
+                new THREE.Vector3((i - COLS / 2) * BLOCK_SIZE, ROWS * BLOCK_SIZE, 0)
+            ]);
+            gridGroup.add(new THREE.Line(geometry, gridMaterial));
+        }
+        for (let i = 0; i <= ROWS; i++) {
+            const geometry = new THREE.BufferGeometry().setFromPoints([
+                new THREE.Vector3((-COLS / 2) * BLOCK_SIZE, i * BLOCK_SIZE, 0),
+                new THREE.Vector3((COLS / 2) * BLOCK_SIZE, i * BLOCK_SIZE, 0)
+            ]);
+            gridGroup.add(new THREE.Line(geometry, gridMaterial));
+        }
+
+        // --- Game Logic ---
+        function getRandomShape() {
+            const keys = Object.keys(SHAPES);
+            return keys[Math.floor(Math.random() * keys.length)];
+        }
+
+        function spawnBlock() {
+            const type = nextBlockType;
+            nextBlockType = getRandomShape();
+            updateNextBlockPreview();
+            activeBlock = { type, matrix: SHAPES[type], x: SPAWN_X, y: SPAWN_Y, color: COLORS[type] };
+            if (checkCollision(activeBlock.x, activeBlock.y, activeBlock.matrix)) handleGameOver();
+            else updateActiveBlockMesh();
+        }
+
+        function updateActiveBlockMesh() {
+            activeBlockGroup.clear();
+            if (!activeBlock) return;
+            const mat = new THREE.MeshStandardMaterial({ color: activeBlock.color, emissive: activeBlock.color, emissiveIntensity: 0.5 });
+            activeBlock.matrix.forEach((row, dy) => {
+                row.forEach((val, dx) => {
+                    if (val) {
+                        const m = new THREE.Mesh(blockGeometry, mat);
+                        m.position.set((activeBlock.x + dx - COLS / 2 + 0.5) * BLOCK_SIZE, (activeBlock.y - dy + 0.5) * BLOCK_SIZE, 0);
+                        activeBlockGroup.add(m);
+                    }
+                });
+            });
+        }
+
+        function updateNextBlockPreview() {
+            nextBlockGroup.clear();
+            const matrix = SHAPES[nextBlockType];
+            const mat = new THREE.MeshStandardMaterial({ color: COLORS[nextBlockType], emissive: COLORS[nextBlockType], emissiveIntensity: 0.3 });
+            matrix.forEach((row, dy) => {
+                row.forEach((val, dx) => {
+                    if (val) {
+                        const m = new THREE.Mesh(blockGeometry, mat);
+                        m.scale.set(0.5, 0.5, 0.5);
+                        m.position.set((dx - matrix[0].length / 2) * BLOCK_SIZE * 0.5, (-dy + matrix.length / 2) * BLOCK_SIZE * 0.5, 0);
+                        nextBlockGroup.add(m);
+                    }
+                });
+            });
+        }
+
+        function checkCollision(x, y, matrix) {
+            for (let dy = 0; dy < matrix.length; dy++) {
+                for (let dx = 0; dx < matrix[dy].length; dx++) {
+                    if (matrix[dy][dx]) {
+                        const nx = x + dx, ny = y - dy;
+                        if (nx < 0 || nx >= COLS || ny < 0 || ny >= ROWS || (ny >= 0 && grid[ny][nx])) return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        function lockBlock() {
+            if (!activeBlock) return;
+            activeBlock.matrix.forEach((row, dy) => {
+                row.forEach((val, dx) => {
+                    if (val) {
+                        const nx = activeBlock.x + dx, ny = activeBlock.y - dy;
+                        if (ny >= 0 && ny < ROWS) grid[ny][nx] = activeBlock.type;
+                    }
+                });
+            });
+            clearLines();
+            spawnBlock();
+            updateLockedBlocksMesh();
+        }
+
+        function clearLines() {
+            let cleared = 0;
+            for (let y = 0; y < ROWS; y++) {
+                if (grid[y].every(c => c !== null)) {
+                    grid.splice(y, 1);
+                    grid.push(Array(COLS).fill(null));
+                    cleared++; y--;
+                }
+            }
+            if (cleared > 0) {
+                playPing();
+                score += [100, 300, 500, 800][cleared - 1] * level;
+                scoreVal.innerText = score.toLocaleString();
+                if (score >= level * 500) { level++; levelVal.innerText = level; }
+            }
+        }
+
+        function updateLockedBlocksMesh() {
+            lockedBlocksMesh.clear();
+            grid.forEach((row, y) => {
+                row.forEach((type, x) => {
+                    if (type) {
+                        const mat = new THREE.MeshStandardMaterial({ color: COLORS[type], emissive: COLORS[type], emissiveIntensity: 0.3 });
+                        const m = new THREE.Mesh(blockGeometry, mat);
+                        m.position.set((x - COLS / 2 + 0.5) * BLOCK_SIZE, (y + 0.5) * BLOCK_SIZE, 0);
+                        lockedBlocksMesh.add(m);
+                    }
+                });
+            });
+        }
+
+        function handleGameOver() {
+            gameOver = true;
+            gameOverOverlay.classList.remove('hidden');
+            setTimeout(() => {
+                grid = Array.from({ length: ROWS }, () => Array(COLS).fill(null));
+                score = 0; level = 1; scoreVal.innerText = '0'; levelVal.innerText = '1';
+                gameOver = false; gameOverOverlay.classList.add('hidden');
+                updateLockedBlocksMesh(); spawnBlock();
+            }, 2000);
+        }
+
+        // --- Interaction ---
+        const raycaster = new THREE.Raycaster();
+        const mouse = new THREE.Vector2();
+
+        window.addEventListener('mousedown', (e) => {
+            if (!gameStarted) return;
+            mouse.x = (e.clientX / window.innerWidth) * 2 - 1;
+            mouse.y = -(e.clientY / window.innerHeight) * 2 + 1;
+            raycaster.setFromCamera(mouse, camera);
+            if (raycaster.intersectObjects(activeBlockGroup.children).length > 0) isGrabbed = true;
+        });
+
+        window.addEventListener('mousemove', (e) => {
+            if (!isGrabbed || !activeBlock) return;
+            mouse.x = (e.clientX / window.innerWidth) * 2 - 1;
+            mouse.y = -(e.clientY / window.innerHeight) * 2 + 1;
+            raycaster.setFromCamera(mouse, camera);
+            const plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0.5);
+            const target = new THREE.Vector3();
+            if (raycaster.ray.intersectPlane(plane, target)) {
+                const local = gridGroup.worldToLocal(target);
+                const nx = Math.round(local.x / BLOCK_SIZE + COLS / 2 - activeBlock.matrix[0].length / 2);
+                const ny = Math.round(local.y / BLOCK_SIZE + activeBlock.matrix.length / 2 - 1);
+                if (!checkCollision(nx, ny, activeBlock.matrix)) { activeBlock.x = nx; activeBlock.y = ny; updateActiveBlockMesh(); }
+            }
+        });
+
+        window.addEventListener('mouseup', () => isGrabbed = false);
+        window.addEventListener('keydown', (e) => {
+            if (activeBlock && (e.key === 'r' || e.key === 'R')) {
+                const m = activeBlock.matrix;
+                const nm = m[0].map((_, i) => m.map(r => r[i]).reverse());
+                if (!checkCollision(activeBlock.x, activeBlock.y, nm)) { activeBlock.matrix = nm; updateActiveBlockMesh(); }
+            }
+        });
+
+        // --- XR ---
+        const controller1 = renderer.xr.getController(0);
+        controller1.addEventListener('selectstart', () => {
+            raycaster.ray.origin.setFromMatrixPosition(controller1.matrixWorld);
+            raycaster.ray.direction.set(0, 0, -1).applyQuaternion(controller1.quaternion);
+            if (raycaster.intersectObjects(activeBlockGroup.children).length > 0) { isGrabbed = true; grabbingController = controller1; }
+        });
+        controller1.addEventListener('selectend', () => { isGrabbed = false; grabbingController = null; });
+        scene.add(controller1);
+
+        const controller2 = renderer.xr.getController(1);
+        controller2.addEventListener('selectstart', () => {
+            raycaster.ray.origin.setFromMatrixPosition(controller2.matrixWorld);
+            raycaster.ray.direction.set(0, 0, -1).applyQuaternion(controller2.quaternion);
+            if (raycaster.intersectObjects(activeBlockGroup.children).length > 0) { isGrabbed = true; grabbingController = controller2; }
+        });
+        controller2.addEventListener('selectend', () => { isGrabbed = false; grabbingController = null; });
+        scene.add(controller2);
+
+        const hand1 = renderer.xr.getHand(0);
+        const hand2 = renderer.xr.getHand(1);
+        const handFactory = new XRHandModelFactory();
+        hand1.add(handFactory.createHandModel(hand1, 'mesh'));
+        hand2.add(handFactory.createHandModel(hand2, 'mesh'));
+        scene.add(hand1, hand2);
+
+        function checkPinch(hand) {
+            if (!hand || !hand.joints) return false;
+            const i = hand.joints['index-finger-tip'], t = hand.joints['thumb-tip'];
+            return i && t && i.position.distanceTo(t.position) < 0.02;
+        }
+
+        // --- Start Game ---
+        startButton.addEventListener('click', () => {
+            gameStarted = true;
+            startOverlay.classList.add('hidden');
+            scorePanel.classList.remove('hidden');
+            instructions.classList.remove('hidden');
+            spawnBlock();
+            if (!audioContext) audioContext = new (window.AudioContext || window.webkitAudioContext)();
+            audioContext.resume();
+        });
+
+        // --- Render Loop ---
+        renderer.setAnimationLoop((time) => {
+            if (!gameStarted) return;
+            const delay = Math.max(100, 500 / (level * 0.5 + 0.5));
+            if (!isGrabbed && activeBlock && time - lastFallTime > delay) {
+                if (!checkCollision(activeBlock.x, activeBlock.y - 1, activeBlock.matrix)) { activeBlock.y--; updateActiveBlockMesh(); }
+                else lockBlock();
+                lastFallTime = time;
+            }
+
+            [hand1, hand2].forEach(h => {
+                const p = checkPinch(h);
+                if (p && !isPinching) {
+                    const i = h.joints['index-finger-tip'];
+                    raycaster.ray.origin.copy(i.position);
+                    raycaster.ray.direction.set(0, 0, -1).applyQuaternion(i.quaternion);
+                    if (raycaster.intersectObjects(activeBlockGroup.children).length > 0) { isGrabbed = true; isPinching = true; grabbingController = h; }
+                } else if (!p && isPinching && grabbingController === h) { isGrabbed = false; isPinching = false; grabbingController = null; }
+            });
+
+            if (isGrabbed && grabbingController && activeBlock) {
+                const target = new THREE.Vector3();
+                if (grabbingController.joints) target.copy(grabbingController.joints['index-finger-tip'].position);
+                else {
+                    raycaster.ray.origin.setFromMatrixPosition(grabbingController.matrixWorld);
+                    raycaster.ray.direction.set(0, 0, -1).applyQuaternion(grabbingController.quaternion);
+                    const plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0.5);
+                    if (!raycaster.ray.intersectPlane(plane, target)) return;
+                }
+                const local = gridGroup.worldToLocal(target);
+                const nx = Math.round(local.x / BLOCK_SIZE + COLS / 2 - activeBlock.matrix[0].length / 2);
+                const ny = Math.round(local.y / BLOCK_SIZE + activeBlock.matrix.length / 2 - 1);
+                if (!checkCollision(nx, ny, activeBlock.matrix)) { activeBlock.x = nx; activeBlock.y = ny; updateActiveBlockMesh(); }
+            }
+
+            gridGroup.position.y = 0.8 + Math.sin(time * 0.001) * 0.01;
+            nextBlockGroup.rotation.y += 0.01;
+            renderer.render(scene, camera);
+        });
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+    </script>
+</body>
+</html>
